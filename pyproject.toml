@@ -1,6 +1,6 @@
 [project]
 name = "anki-activitywatch"
-version = "1.0.0"
+version = "1.0.1"
 description = "Anki add-on that tells ActivityWatch which deck you are working in."
 requires-python = ">=3.13,<3.14"
 license = "MIT"

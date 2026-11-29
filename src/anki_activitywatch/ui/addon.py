@@ -12,7 +12,7 @@ from ..aw_client import AWClient
 from ..core import settings as settings_mod
 from ..core.settings import Settings
 from ..core.tracker import Context, Tracker
-from .window_context import current_context
+from .window_context import BrowserDeckCache, current_context
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +24,7 @@ class Addon:
         self.settings: Settings = settings_mod.parse(mw.addonManager.getConfig(module))
         self.tracker = Tracker(self.settings.interval)
         self.client = AWClient(self.settings.url, self.settings.interval)
+        self.browser_cache = BrowserDeckCache()
         self.timer = QTimer(mw)
         qconnect(self.timer.timeout, self.tick)
 
@@ -34,7 +35,8 @@ class Addon:
         gui_hooks.profile_will_close.append(self.stop)
         gui_hooks.reviewer_did_show_question.append(lambda *_: self.soon())
         gui_hooks.state_did_change.append(lambda *_: self.soon())
-        gui_hooks.browser_did_change_row.append(lambda *_: self.soon())
+        gui_hooks.browser_did_change_row.append(lambda *_: self._selection_changed())
+        gui_hooks.operation_did_execute.append(lambda *_: self.browser_cache.invalidate())  # e.g. Change Deck
         gui_hooks.add_cards_did_change_deck.append(lambda *_: self.soon())
         gui_hooks.focus_did_change.append(self._on_focus)
         self.mw.addonManager.setConfigUpdatedAction(self.module, self._on_config)
@@ -51,6 +53,7 @@ class Addon:
 
     def stop(self) -> None:
         self.timer.stop()
+        self.browser_cache.invalidate()
         self._send(None)  # end the current event now
         self.client.stop()
 
@@ -63,7 +66,7 @@ class Addon:
 
     def tick(self) -> None:
         try:
-            context = current_context(self.mw)
+            context = current_context(self.mw, self.browser_cache)
         except Exception:  # an add-on bug must never surface as an Anki error
             log.debug("anki-activitywatch: could not read the Anki context", exc_info=True)
             context = None
@@ -72,6 +75,10 @@ class Addon:
     def _send(self, context: Context | None) -> None:
         for hb in self.tracker.update(context, datetime.now(UTC)):
             self.client.submit(hb)
+
+    def _selection_changed(self) -> None:
+        self.browser_cache.invalidate()
+        self.soon()
 
     def _on_focus(self, new: QWidget | None, old: QWidget | None) -> None:
         if new is None or old is None or new.window() is not old.window():

@@ -1,3 +1,5 @@
+import http.client
+import threading
 import urllib.error
 from datetime import UTC, datetime
 from typing import Any
@@ -131,3 +133,82 @@ def test_worker_thread_sends_and_stops():
     c.submit(HB)
     c.stop(wait=5)
     assert any(u.endswith("pulsetime=10") for _, u, _ in fake.calls)
+
+
+def wait_for(cond: Any, timeout: float = 5.0) -> bool:
+    end = threading.Event()
+    for _ in range(int(timeout / 0.01)):
+        if cond():
+            return True
+        end.wait(0.01)
+    return bool(cond())
+
+
+def test_incomplete_read_is_caught():
+    def truncated(method: str, url: str, body: Any, timeout: float) -> Any:
+        raise http.client.IncompleteRead(b"{", 10)
+
+    c = AWClient(BASE, 5, fetch=truncated, clock=Clock())
+    assert c.process(HB) is False
+    assert "IncompleteRead" in (c.status().last_error or "")
+
+
+def test_worker_survives_any_exception():
+    """Regression: an exception outside the caught tuple used to kill the worker for the session."""
+    fake = FakeAW({BUCKET: {}})
+    errors = [http.client.IncompleteRead(b"", 5), RuntimeError("boom")]
+
+    def flaky(method: str, url: str, body: Any, timeout: float) -> Any:
+        if errors:
+            raise errors.pop(0)
+        return fake(method, url, body, timeout)
+
+    c = AWClient(BASE, 5, fetch=flaky, clock=Clock(), retry_seconds=0)
+    c.start()
+    for _ in range(3):
+        c.submit(HB)
+    assert wait_for(lambda: c.status().last_ok is not None)
+    assert c.running
+    c.stop(wait=5)
+    assert not errors
+
+
+def test_stop_sends_what_was_queued_then_exits():
+    fake = FakeAW({BUCKET: {}})
+    c = make(fake)
+    c.start()
+    c.submit(HB)  # e.g. the end-of-event heartbeat Addon.stop sends just before stopping
+    c.stop(wait=5)
+    assert any(u.endswith("pulsetime=10") for _, u, _ in fake.calls)
+    assert c._thread is None and not c.running
+
+
+def test_stop_works_with_a_full_queue_and_keeps_a_slow_thread():
+    """Regression: with the queue full the stop sentinel was dropped and the thread reference
+    forgotten while the worker kept running."""
+    release, entered = threading.Event(), threading.Event()
+    fake = FakeAW({BUCKET: {}})
+
+    def slow(method: str, url: str, body: Any, timeout: float) -> Any:
+        entered.set()
+        release.wait(5)
+        return fake(method, url, body, timeout)
+
+    c = AWClient(BASE, 5, fetch=slow, clock=Clock(), max_queue=2)
+    c.start()
+    c.submit(HB)
+    assert entered.wait(5)  # the worker is stuck in a request
+    c.submit(HB)
+    c.submit(HB)  # queue full
+    c.stop(wait=0.05)
+    old = c._thread
+    assert old is not None and old.is_alive()  # not forgotten while still running
+    assert not c.running
+    c.start()  # a restart gets a fresh worker and queue
+    assert c._thread is not old and c.running
+    release.set()
+    old.join(5)
+    assert not old.is_alive()  # the old worker ended once its queue was empty
+    c.submit(HB)
+    c.stop(wait=5)
+    assert c._thread is None
